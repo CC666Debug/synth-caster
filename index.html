@@ -63,6 +63,7 @@
     background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--warn);
     padding: 12px 14px; border-radius: 12px; color: var(--muted); font-size: 14px;
   }
+  .notice.stuck { position: fixed; z-index: 30; left: 50%; transform: translateX(-50%); width: min(620px, calc(100% - 32px)); bottom: calc(max(18px, env(safe-area-inset-bottom)) + 58px); box-shadow: 0 8px 28px rgba(0, 0, 0, .55); cursor: pointer; }
   .notice[hidden] { display: none; }
 
   /* Now playing and the controls share one slim card. */
@@ -479,7 +480,7 @@ let httpOK = false; try { httpOK = localStorage.getItem('http_ok') === '1'; } ca
 // Brave won't load old http:// streams at a bare number address (Radio Caprice) inside this secure app,
 // but it will by name: sslip.io turns 1.2.3.4 into the name 1-2-3-4.sslip.io (free, same server). Speakers keep the original link.
 const hereSrc = u => location.protocol === 'https:' ? u.replace(/^http:\/\/(\d+)\.(\d+)\.(\d+)\.(\d+)(?=[:/]|$)/, 'http://$1-$2-$3-$4.sslip.io') : u;
-const VERSION = '1.30.0';
+const VERSION = '1.31.0';
 const $ = id => document.getElementById(id);
 const els = {
   castBtn: $('castBtn'), castLabel: $('castLabel'), notice: $('notice'), where: $('where'),
@@ -835,6 +836,7 @@ function loadStation(s) {
   loadStartedAt = t;
   diag('sending ' + s.name + ' to ' + session.getCastDevice().friendlyName + ' · ' + s.url);
   kickStart();
+  hangSend(s.id, session.getCastDevice().friendlyName);
   session.loadMedia(req).then(() => {
     diag('speaker accepted ' + s.name + ' after ' + ((performance.now() - t) / 1000).toFixed(2) + 's');
     kickStart();
@@ -866,6 +868,71 @@ function watchStall() {
 }
 
 // Watches the speaker: notes when it's really playing, and restarts the station if its stream drops.
+// A stuck speaker or group (12-21 log: one group took every station and hung on "buffering", while another group played
+// the same one in a second; rebooting its speakers fixed it). One station that hangs can be the station's fault, so
+// only two different ones in a row on the same speaker count as stuck. Anything that plays there clears it.
+const HANG_MSG = 15000, HANG_MIN = 6000, HANG_KEEP = 30 * 60e3;
+let hangTimer = null, hangShown = false, hangBox = null;
+// Its own floating box: the normal notice scrolls away or hides with the mini player. A tap closes it.
+function hangNotice(msg) {
+  if (!hangBox) {
+    hangBox = document.createElement('div'); hangBox.id = 'hangBox'; hangBox.className = 'notice stuck'; hangBox.setAttribute('role', 'status');
+    hangBox.addEventListener('click', hangHide); document.body.append(hangBox);
+  }
+  hangBox.textContent = msg; hangBox.hidden = false;
+}
+function hangHide() { hangShown = false; if (hangBox) hangBox.hidden = true; }
+function hangRead() { try { return JSON.parse(safeGet('sc_hang')) || {}; } catch (e) { return {}; } }
+function hangSave(h) { try { localStorage.setItem('sc_hang', JSON.stringify(h)); } catch (e) {} }
+function hangSay(dev, n) {
+  hangNotice(n >= 2
+    ? dev + ' looks stuck: ' + n + ' stations in a row wouldn’t start on it. Try another speaker or group. To fix it, reboot it in the Google Home app (for a group, reboot each speaker in it).'
+    : 'No sound from ' + dev + ' yet. Try another station. If that one hangs too, the speaker is probably stuck.');
+  hangShown = true;
+  diag('told: ' + dev + (n >= 2 ? ' looks stuck, ' + n + ' in a row' : ' has no sound yet'));
+}
+// The station that was sent last never got past buffering: note it. Returns true when it wasn't counted before.
+function hangCount(h) {
+  const p = h.p; if (!p || !p.buf || (p.end || Date.now()) - p.at < HANG_MIN) return false;
+  if (h.dev !== p.dev || Date.now() - (h.at || 0) > HANG_KEEP) { h.dev = p.dev; h.keys = []; }
+  h.at = Date.now();
+  if (h.keys.includes(p.key)) return false;
+  h.keys.push(p.key); return true;
+}
+function hangSend(key, dev) {
+  const h = hangRead(), now = Date.now(), PS = chrome.cast.media.PlayerState;
+  if (h.p && h.p.key === key && h.p.dev === dev && !h.p.end && now - h.p.at < 60000) return;   // the same one's next link
+  hangHide();
+  const added = hangCount(h);
+  h.p = { key, dev, at: now, buf: player.playerState === PS.BUFFERING };
+  hangSave(h);
+  if (added && h.dev === dev && h.keys.length >= 2) hangSay(dev, h.keys.length);
+  clearTimeout(hangTimer);
+  hangTimer = setTimeout(() => {
+    const g = hangRead();
+    if (!g.p || g.p.at !== now || g.p.end || player.playerState !== PS.BUFFERING) return;
+    hangCount(g); hangSave(g);
+    hangSay(dev, g.keys.length);
+  }, HANG_MSG);
+}
+function hangState() {
+  const PS = chrome.cast.media.PlayerState, h = hangRead();
+  if (player.playerState === PS.PLAYING) {
+    clearTimeout(hangTimer);
+    if (h.p || h.keys) hangSave({});
+    hangHide();
+    return;
+  }
+  if (!h.p) return;
+  if (player.playerState === PS.BUFFERING) { h.p.buf = true; h.p.end = 0; }
+  else if (player.playerState === PS.PAUSED) h.p = null;
+  else {
+    const s = ctx.getCurrentSession(), m = s && s.getMediaSession && s.getMediaSession();
+    if (m && m.idleReason === chrome.cast.media.IdleReason.ERROR) h.p = null;   // it failed outright: not a stuck speaker
+    else if (!h.p.end) h.p.end = Date.now();
+  }
+  hangSave(h);
+}
 let lastSpeakerState = null, loadStartedAt = 0;
 function onSpeakerState() {
   const PS = chrome.cast.media.PlayerState;
@@ -877,6 +944,7 @@ function onSpeakerState() {
     + (loadStartedAt ? ' · ' + ((performance.now() - loadStartedAt) / 1000).toFixed(2) + 's since sending' : ''));
   watchStall();
   lastSpeakerState = player.playerState;
+  hangState();
   if (player.playerState === PS.PLAYING) {
     const r = remoteStation();
     speakerLoading = null; speakerRetries = 0; speakerReconnecting = false;
